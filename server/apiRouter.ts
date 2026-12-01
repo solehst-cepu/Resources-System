@@ -1388,7 +1388,12 @@ export function createApiRouter(): express.Router {
         const patch: Record<string, unknown> = { updated_at: nowIso };
         if (status) {
           patch.status = status;
-          if (status === 'Diproses' && !existing.processed_at) patch.processed_at = nowIso;
+          if (
+            ['Diproses', 'Dalam Pengiriman', 'Siap Diambil', 'Selesai'].includes(status) &&
+            !existing.processed_at
+          ) {
+            patch.processed_at = nowIso;
+          }
           if (status === 'Selesai') patch.completed_at = nowIso;
           if (status === 'Dibatalkan') {
             patch.cancelled_at = nowIso;
@@ -1501,7 +1506,12 @@ export function createApiRouter(): express.Router {
 
         if (status && status !== prevStatus) {
           order.status = status;
-          if (status === 'Diproses' && !order.processed_at) order.processed_at = nowIso;
+          if (
+            ['Diproses', 'Dalam Pengiriman', 'Siap Diambil', 'Selesai'].includes(status) &&
+            !order.processed_at
+          ) {
+            order.processed_at = nowIso;
+          }
           if (status === 'Selesai') order.completed_at = nowIso;
           if (status === 'Dibatalkan') {
             order.cancelled_at = nowIso;
@@ -1785,6 +1795,7 @@ export function createApiRouter(): express.Router {
           const prevStatus = order.status;
           order.item.gallon_delivered_qty = dQty;
           order.item.gallon_empty_received_qty = eQty;
+          order.processed_at = order.processed_at || nowIso;
           order.status = 'Selesai';
           order.completed_at = nowIso;
           order.updated_at = nowIso;
@@ -2764,9 +2775,9 @@ export function createApiRouter(): express.Router {
           const admin = getSupabaseAdmin()!;
           let oQ = admin
             .from('orders')
-            .select('*,units(name),order_items(*)')
+            .select('*,units(name),order_items(*),order_status_history(id,order_id,from_status,to_status,changed_by_name,note,created_at)')
             .order('created_at', { ascending: false })
-            .limit(500);
+            .limit(1000);
           if (user.role === 'kepala_unit') {
             oQ = oQ
               .in('service_type', ['fotokopi', 'laminating', 'galon'])

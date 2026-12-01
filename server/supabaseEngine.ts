@@ -511,6 +511,22 @@ export async function sbListOrders(
 export function mapSupabaseOrderRow(row: Record<string, unknown>): OrderRecord {
   const itemArr = (row.order_items as Array<Record<string, unknown>>) || [];
   const item = itemArr[0] || {};
+  const historyRows = Array.isArray(row.order_status_history)
+    ? [...(row.order_status_history as NonNullable<OrderRecord['history']>)].sort(
+        (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+      )
+    : undefined;
+
+  let processedAt = (row.processed_at as string) || null;
+  if (!processedAt && historyRows && historyRows.length > 0) {
+    const firstResp = [...historyRows]
+      .reverse()
+      .find((h) => h.to_status !== 'Menunggu Diproses' && h.to_status !== 'Dibatalkan');
+    if (firstResp?.created_at) {
+      processedAt = firstResp.created_at;
+    }
+  }
+
   return {
     id: row.id as string,
     order_number: row.order_number as string,
@@ -532,7 +548,7 @@ export function mapSupabaseOrderRow(row: Record<string, unknown>): OrderRecord {
     assigned_staff_name: (row.assigned_staff_name as string) || null,
     created_at: row.created_at as string,
     updated_at: row.updated_at as string,
-    processed_at: (row.processed_at as string) || null,
+    processed_at: processedAt,
     completed_at: (row.completed_at as string) || null,
     cancelled_at: (row.cancelled_at as string) || null,
     item: {
@@ -557,6 +573,7 @@ export function mapSupabaseOrderRow(row: Record<string, unknown>): OrderRecord {
       laminating_actual_sheets: item.laminating_actual_sheets as number | null,
     },
     attachments: (row.order_attachments as OrderRecord['attachments']) || [],
+    ...(historyRows ? { history: historyRows } : {}),
   };
 }
 
