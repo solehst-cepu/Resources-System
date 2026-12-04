@@ -5,7 +5,6 @@ import {
   Droplets,
   MapPin,
   Package,
-  RefreshCw,
   UserCheck,
 } from 'lucide-react';
 import { apiRequest } from '../lib/apiClient.ts';
@@ -16,8 +15,6 @@ import type {
   OrderRecord,
   Unit,
 } from '../types/lrms.ts';
-import { formatDateTimeID } from '../utils/calculations.ts';
-import { OrderStatusText } from './StatusText.tsx';
 
 interface MasterSnapshot {
   units: Unit[];
@@ -36,7 +33,6 @@ export function AdminGallonQuickOrderView({
   const [locations, setLocations] = useState<LocationItem[]>([]);
   const [units, setUnits] = useState<Unit[]>([]);
   const [balances, setBalances] = useState<InventoryBalance[]>([]);
-  const [recentOrders, setRecentOrders] = useState<OrderRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -71,17 +67,15 @@ export function AdminGallonQuickOrderView({
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [master, inv, ord] = await Promise.all([
+      const [master, inv] = await Promise.all([
         apiRequest<MasterSnapshot>('/master'),
         apiRequest<{ balances: InventoryBalance[] }>('/inventory/overview'),
-        apiRequest<{ items: OrderRecord[] }>('/orders?serviceType=galon&page=1&pageSize=12'),
       ]);
 
       const activeLocs = master.locations.filter((l) => l.is_active);
       setUnits(master.units);
       setLocations(activeLocs);
       setBalances(inv.balances);
-      setRecentOrders(ord.items);
 
       if (activeLocs.length > 0) {
         setLocationId((prev) => (prev && activeLocs.some((l) => l.id === prev) ? prev : activeLocs[0].id));
@@ -180,7 +174,7 @@ export function AdminGallonQuickOrderView({
   }
 
   return (
-    <div className="space-y-6">
+    <div className="max-w-2xl mx-auto space-y-6">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div>
@@ -195,7 +189,7 @@ export function AdminGallonQuickOrderView({
           <button
             type="button"
             onClick={onOpenInventory}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 w-fit"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 w-fit shrink-0"
           >
             <Package className="w-3.5 h-3.5 text-[#1755CE]" />
             <span>Buka Inventory Galon</span>
@@ -203,12 +197,11 @@ export function AdminGallonQuickOrderView({
         )}
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Form Input Cepat */}
-        <form
-          onSubmit={handleSubmit}
-          className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6 space-y-4 h-fit"
-        >
+      {/* Form Input Cepat */}
+      <form
+        onSubmit={handleSubmit}
+        className="bg-white border border-slate-200 rounded-xl p-6 space-y-4"
+      >
           <div className="flex items-center gap-2.5 pb-3 border-b border-slate-200">
             <div className="w-8 h-8 rounded-lg bg-[#1755CE]/10 flex items-center justify-center shrink-0">
               <Droplets className="w-4 h-4 text-[#1755CE]" />
@@ -404,85 +397,7 @@ export function AdminGallonQuickOrderView({
                 : 'Simpan sebagai Antrean Order Galon'}
             </span>
           </button>
-        </form>
-
-        {/* Tabel Ringkas Order Galon Terbaru */}
-        <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl overflow-hidden h-fit">
-          <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
-            <div>
-              <h3 className="text-sm font-bold text-slate-900">Riwayat Order Air Galon Terbaru</h3>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Termasuk order yang diinput cepat oleh Admin serta pesanan reguler dari unit.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => void loadData()}
-              className="p-1.5 rounded-lg border border-slate-200 text-slate-500 hover:text-slate-800 hover:bg-slate-50"
-              title="Segarkan daftar"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-            </button>
-          </div>
-
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="bg-slate-50 border-b border-slate-200 text-[11px] text-slate-500">
-                  <th className="py-2.5 px-4">Order &amp; Waktu</th>
-                  <th className="py-2.5 px-3">Nama &amp; Lokasi</th>
-                  <th className="py-2.5 px-3 text-right">Diambil / Kosong</th>
-                  <th className="py-2.5 px-4 text-right">Status</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {recentOrders.length === 0 ? (
-                  <tr>
-                    <td colSpan={4} className="py-10 px-4 text-center text-slate-500">
-                      Belum ada transaksi order galon tercatat.
-                    </td>
-                  </tr>
-                ) : (
-                  recentOrders.map((o) => {
-                    const taken = o.item.gallon_delivered_qty ?? o.item.gallon_requested_qty ?? 0;
-                    const empty =
-                      o.item.gallon_empty_received_qty ?? o.item.gallon_empty_return_planned ?? 0;
-                    return (
-                      <tr
-                        key={o.id}
-                        onClick={() => onSelectOrder(o.id)}
-                        className="hover:bg-slate-50 cursor-pointer transition-colors"
-                      >
-                        <td className="py-2.5 px-4 whitespace-nowrap">
-                          <div className="font-mono tabular-nums font-semibold text-[#1755CE]">
-                            {o.order_number}
-                          </div>
-                          <div className="text-[11px] font-mono text-slate-400">
-                            {formatDateTimeID(o.created_at)}
-                          </div>
-                        </td>
-                        <td className="py-2.5 px-3">
-                          <div className="font-semibold text-slate-900">{o.requester_name}</div>
-                          <div className="text-[11px] text-slate-500">
-                            {o.location_label || o.unit_name}
-                          </div>
-                        </td>
-                        <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap">
-                          <span className="font-bold text-[#1755CE]">{taken}</span> isi ·{' '}
-                          <span className="font-semibold text-slate-700">{empty}</span> ksg
-                        </td>
-                        <td className="py-2.5 px-4 text-right whitespace-nowrap">
-                          <OrderStatusText status={o.status} />
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </div>
+      </form>
     </div>
   );
 }
