@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Download,
+  Droplets,
   Eye,
   FileSpreadsheet,
   FileText,
@@ -47,10 +48,12 @@ export function OrderManagementView({
   mineOnly = false,
   initialSelectedOrderId,
   onClearSelectedOrder,
+  onOpenAdminQuickGallon,
 }: {
   mineOnly?: boolean;
   initialSelectedOrderId?: string | null;
   onClearSelectedOrder?: () => void;
+  onOpenAdminQuickGallon?: () => void;
 }) {
   const { user } = useAuth();
   const { showToast } = useToast();
@@ -348,6 +351,16 @@ export function OrderManagementView({
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
+          {isAdmin && onOpenAdminQuickGallon && (
+            <button
+              type="button"
+              onClick={onOpenAdminQuickGallon}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1755CE] hover:bg-[#1244a8] text-white text-xs font-semibold whitespace-nowrap"
+            >
+              <Droplets className="w-3.5 h-3.5" />
+              <span>Input Order Galon (Admin)</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => exportToCSV('daftar-order-lrms', exportColumns, orders)}

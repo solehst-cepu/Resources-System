@@ -34,6 +34,7 @@ import { DashboardView, type NavSection } from './components/DashboardView.tsx';
 import { ServiceOrderFormView } from './components/ServiceOrderForms.tsx';
 import { OrderManagementView } from './components/OrderManagementView.tsx';
 import { InventoryGallonView, type InventoryTab } from './components/InventoryGallonView.tsx';
+import { AdminGallonQuickOrderView } from './components/AdminGallonQuickOrderView.tsx';
 import { KepalaUnitPhotocopyReportView } from './components/KepalaUnitPhotocopyReportView.tsx';
 import { ReportsAnalyticsView } from './components/ReportsAnalyticsView.tsx';
 import { MasterDataView } from './components/MasterDataView.tsx';
@@ -126,6 +127,7 @@ function WorkspaceShell() {
     { key: 'order_laminating', label: 'Laminating · Buat Permintaan', group: 'Layanan', icon: Layers, visible: true },
     { key: 'my_orders', label: 'Pesanan Saya', group: 'Layanan', icon: History, visible: true },
     { key: 'order_management', label: 'Order Management', group: 'Operasional', icon: ClipboardList, visible: isAdmin },
+    { key: 'admin_gallon_entry', label: 'Input Order Galon (Admin)', group: 'Operasional', icon: Droplets, visible: isAdmin },
     { key: 'inventory_galon', label: 'Inventory · Air Galon', group: 'Operasional', icon: Package, visible: isAdmin },
     {
       key: 'kepala_unit_report',
@@ -385,12 +387,20 @@ function WorkspaceShell() {
               mineOnly={false}
               initialSelectedOrderId={selectedOrderId}
               onClearSelectedOrder={() => setSelectedOrderId(null)}
+              onOpenAdminQuickGallon={() => navigateTo('admin_gallon_entry')}
+            />
+          )}
+          {section === 'admin_gallon_entry' && isAdmin && (
+            <AdminGallonQuickOrderView
+              onSelectOrder={openOrderFromAnywhere}
+              onOpenInventory={() => navigateTo('inventory_galon')}
             />
           )}
           {section === 'inventory_galon' && isAdmin && (
             <InventoryGallonView
               onSelectOrder={openOrderFromAnywhere}
               initialTab={inventoryInitialTab}
+              onOpenAdminQuickGallon={() => navigateTo('admin_gallon_entry')}
             />
           )}
           {section === 'kepala_unit_report' && (isKepalaUnit || isAdmin) && (

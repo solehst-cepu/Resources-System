@@ -23,6 +23,7 @@ export type NavSection =
   | 'order_laminating'
   | 'my_orders'
   | 'order_management'
+  | 'admin_gallon_entry'
   | 'inventory_galon'
   | 'kepala_unit_report'
   | 'reports_analytics'

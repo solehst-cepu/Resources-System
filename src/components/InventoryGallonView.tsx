@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ClipboardCheck,
   Download,
+  Droplets,
   Edit3,
   FileSpreadsheet,
   FileText,
@@ -62,9 +63,11 @@ const INV_TABS: Array<{ key: InventoryTab; label: string }> = [
 export function InventoryGallonView({
   onSelectOrder,
   initialTab,
+  onOpenAdminQuickGallon,
 }: {
   onSelectOrder: (orderId: string) => void;
   initialTab?: InventoryTab;
+  onOpenAdminQuickGallon?: () => void;
 }) {
   const { showToast } = useToast();
   const [tab, setTab] = useState<InventoryTab>(initialTab || 'dashboard');
@@ -1089,7 +1092,7 @@ export function InventoryGallonView({
       {/* 4. DISTRIBUSI GALON */}
       {tab === 'distribusi' && (
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-          <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+          <div className="px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
             <div>
               <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
                 <ArrowUpFromLine className="w-4 h-4 text-[#1755CE]" />
@@ -1099,6 +1102,16 @@ export function InventoryGallonView({
                 Klik baris order aktif untuk membuka modal konfirmasi pengiriman &amp; penerimaan galon kosong secara atomic.
               </p>
             </div>
+            {onOpenAdminQuickGallon && (
+              <button
+                type="button"
+                onClick={onOpenAdminQuickGallon}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1755CE] hover:bg-[#1244a8] text-white text-xs font-semibold w-fit shrink-0"
+              >
+                <Droplets className="w-3.5 h-3.5" />
+                <span>Input Order Galon (Admin)</span>
+              </button>
+            )}
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">

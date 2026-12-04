@@ -1690,6 +1690,502 @@ export function createApiRouter(): express.Router {
     }
   );
 
+  // 6B. Input Order Galon Cepat oleh Admin (pilih lokasi, ketik nama manual, galon diambil, galon kosong disetor)
+  router.post(
+    '/orders/admin-gallon-quick',
+    requireAuth,
+    requireRoles('super_admin', 'admin_resources'),
+    async (req: AuthedRequest, res) => {
+      try {
+        const user = req.lrmsUser!;
+        const {
+          location_id,
+          requester_name,
+          taken_qty,
+          empty_returned_qty,
+          inventory_location_id,
+          complete_immediately,
+          notes,
+        } = req.body as {
+          location_id?: string;
+          requester_name?: string;
+          taken_qty?: number;
+          empty_returned_qty?: number;
+          inventory_location_id?: string;
+          complete_immediately?: boolean;
+          notes?: string;
+        };
+
+        const cleanLocationId = String(location_id || '').trim();
+        const cleanRequesterName = String(requester_name || '').trim();
+        const takenQty = Number(taken_qty);
+        const emptyQty = Number(empty_returned_qty ?? 0);
+        const completeNow = complete_immediately !== false;
+        const cleanInvLocId = inventory_location_id ? String(inventory_location_id).trim() : '';
+        const cleanNotes = typeof notes === 'string' ? notes.trim().slice(0, 500) : '';
+
+        if (!cleanLocationId) {
+          res.status(400).json({ error: 'Lokasi wajib dipilih.' });
+          return;
+        }
+        if (!cleanRequesterName || cleanRequesterName.length > 120) {
+          res.status(400).json({ error: 'Nama pemesan/pengambil wajib diisi (maksimal 120 karakter).' });
+          return;
+        }
+        if (!Number.isInteger(takenQty) || takenQty < 1 || takenQty > 500) {
+          res.status(400).json({ error: 'Jumlah galon yang diambil harus bilangan bulat 1–500.' });
+          return;
+        }
+        if (!Number.isInteger(emptyQty) || emptyQty < 0 || emptyQty > 500) {
+          res.status(400).json({ error: 'Jumlah galon kosong yang disetorkan harus bilangan bulat 0–500.' });
+          return;
+        }
+
+        const nowIso = new Date().toISOString();
+        const todayDate = nowIso.slice(0, 10);
+        const nowTime = nowIso.slice(11, 16);
+
+        if (isSupabaseConfigured()) {
+          const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+          if (!uuidRegex.test(cleanLocationId)) {
+            res.status(400).json({ error: 'Format ID lokasi tidak valid.' });
+            return;
+          }
+          if (cleanInvLocId && !uuidRegex.test(cleanInvLocId)) {
+            res.status(400).json({ error: 'Format ID lokasi penyimpanan stok tidak valid.' });
+            return;
+          }
+
+          const admin = getSupabaseAdmin()!;
+
+          const { data: loc, error: locErr } = await admin
+            .from('locations')
+            .select('id,building,floor,room,unit_id,is_active')
+            .eq('id', cleanLocationId)
+            .maybeSingle();
+          if (locErr) throw new Error(locErr.message);
+          if (!loc) {
+            res.status(404).json({ error: 'Lokasi yang dipilih tidak ditemukan.' });
+            return;
+          }
+          if (loc.is_active === false) {
+            res.status(400).json({ error: 'Lokasi yang dipilih sedang nonaktif.' });
+            return;
+          }
+
+          let resolvedUnitId = loc.unit_id as string | null;
+          if (!resolvedUnitId) {
+            if (user.primary_unit_id) {
+              resolvedUnitId = user.primary_unit_id;
+            } else {
+              const { data: fallbackUnits } = await admin
+                .from('units')
+                .select('id')
+                .eq('is_active', true)
+                .order('name')
+                .limit(1);
+              resolvedUnitId = fallbackUnits?.[0]?.id || null;
+              if (!resolvedUnitId) {
+                const { data: anyUnits } = await admin.from('units').select('id').limit(1);
+                resolvedUnitId = anyUnits?.[0]?.id || null;
+              }
+            }
+          }
+          if (!resolvedUnitId) {
+            res.status(400).json({ error: 'Master unit belum tersedia di sistem.' });
+            return;
+          }
+
+          let resolvedInvLocId = cleanInvLocId;
+          if (completeNow) {
+            if (resolvedInvLocId) {
+              const { data: invLoc, error: invErr } = await admin
+                .from('inventory_locations')
+                .select('id,name,is_active')
+                .eq('id', resolvedInvLocId)
+                .maybeSingle();
+              if (invErr && invErr.message.includes('is_active')) {
+                const { data: invFb } = await admin
+                  .from('inventory_locations')
+                  .select('id,name')
+                  .eq('id', resolvedInvLocId)
+                  .maybeSingle();
+                if (!invFb) {
+                  res.status(404).json({ error: 'Lokasi penyimpanan stok galon tidak ditemukan.' });
+                  return;
+                }
+              } else {
+                if (invErr) throw new Error(invErr.message);
+                if (!invLoc) {
+                  res.status(404).json({ error: 'Lokasi penyimpanan stok galon tidak ditemukan.' });
+                  return;
+                }
+                if (invLoc.is_active === false) {
+                  res.status(400).json({ error: `Lokasi stok ${invLoc.name} sedang nonaktif.` });
+                  return;
+                }
+              }
+            } else {
+              const { data: invList, error: invListErr } = await admin
+                .from('inventory_locations')
+                .select('id,is_default,is_active')
+                .order('is_default', { ascending: false })
+                .order('code', { ascending: true });
+              if (invListErr && invListErr.message.includes('is_active')) {
+                const { data: invFbList } = await admin
+                  .from('inventory_locations')
+                  .select('id,is_default')
+                  .order('is_default', { ascending: false })
+                  .order('code', { ascending: true })
+                  .limit(1);
+                resolvedInvLocId = invFbList?.[0]?.id || '';
+              } else {
+                if (invListErr) throw new Error(invListErr.message);
+                const activeInv = (invList || []).filter((l) => l.is_active !== false);
+                resolvedInvLocId = activeInv[0]?.id || '';
+              }
+              if (!resolvedInvLocId) {
+                res.status(400).json({ error: 'Tidak ada lokasi penyimpanan stok galon yang aktif.' });
+                return;
+              }
+            }
+
+            const { data: galonItem } = await admin
+              .from('inventory_items')
+              .select('id')
+              .eq('sku', 'GALON-19L')
+              .maybeSingle();
+            if (!galonItem) {
+              res.status(400).json({ error: 'Master item GALON-19L belum tersedia.' });
+              return;
+            }
+            const { data: balRow } = await admin
+              .from('inventory_balances')
+              .select('id,qty_filled')
+              .eq('item_id', galonItem.id)
+              .eq('location_id', resolvedInvLocId)
+              .maybeSingle();
+            if (!balRow) {
+              res.status(400).json({ error: 'Saldo inventaris pada gudang penyimpanan ini belum tersedia.' });
+              return;
+            }
+            if (Number(balRow.qty_filled || 0) < takenQty) {
+              res.status(400).json({
+                error: `Stok galon isi di gudang terpilih tidak mencukupi (tersedia ${balRow.qty_filled}, diminta ${takenQty}).`,
+              });
+              return;
+            }
+          }
+
+          const { data: orderNumber, error: numErr } = await admin.rpc('generate_order_number', {
+            p_service_type: 'galon',
+          });
+          if (numErr || !orderNumber) {
+            throw new Error(numErr?.message || 'Gagal membuat nomor order.');
+          }
+
+          const locationLabel = `${loc.building} · ${loc.floor} · ${loc.room}`;
+          const helperNote = cleanNotes || `Input cepat oleh Admin (${user.full_name}) untuk ${cleanRequesterName}.`;
+
+          const { data: orderRow, error: orderErr } = await admin
+            .from('orders')
+            .insert({
+              order_number: orderNumber,
+              service_type: 'galon',
+              requester_id: user.id,
+              requester_name: cleanRequesterName,
+              requester_email: user.email,
+              unit_id: resolvedUnitId,
+              location_id: loc.id,
+              location_label: locationLabel,
+              status: 'Menunggu Diproses',
+              needed_date: todayDate,
+              needed_time: nowTime,
+              notes: helperNote,
+              internal_notes: `Order galon dibantu pengisiannya oleh Admin: ${user.full_name} (${user.email})`,
+              assigned_staff_id: user.id,
+              assigned_staff_name: user.full_name,
+            })
+            .select('id,order_number')
+            .single();
+
+          if (orderErr || !orderRow) {
+            throw new Error(orderErr?.message || 'Gagal menyimpan order galon.');
+          }
+
+          const { error: itemErr } = await admin.from('order_items').insert({
+            order_id: orderRow.id,
+            gallon_requested_qty: takenQty,
+            gallon_empty_return_planned: emptyQty,
+          });
+          if (itemErr) {
+            await admin.from('orders').delete().eq('id', orderRow.id);
+            throw new Error(itemErr.message);
+          }
+
+          await admin.from('order_status_history').insert({
+            order_id: orderRow.id,
+            from_status: null,
+            to_status: 'Menunggu Diproses',
+            changed_by: user.id,
+            changed_by_name: user.full_name,
+            note: `Order galon diinput oleh Admin (${user.full_name}) untuk ${cleanRequesterName}.`,
+          });
+
+          if (completeNow) {
+            const { error: rpcErr } = await admin.rpc('rpc_complete_gallon_delivery', {
+              p_order_id: orderRow.id,
+              p_location_id: resolvedInvLocId,
+              p_delivered_qty: takenQty,
+              p_empty_received_qty: emptyQty,
+              p_actor_id: user.id,
+              p_actor_name: user.full_name,
+              p_notes: cleanNotes || `Pengambilan galon (${cleanRequesterName}) — diinput cepat oleh Admin`,
+            });
+            if (rpcErr) {
+              await admin.from('orders').delete().eq('id', orderRow.id);
+              throw new Error(rpcErr.message);
+            }
+            await admin
+              .from('orders')
+              .update({ processed_at: nowIso })
+              .eq('id', orderRow.id)
+              .is('processed_at', null);
+          } else {
+            await admin.from('notifications').insert({
+              target_role: 'admin_resources',
+              title: 'Order Galon Baru (Input Admin)',
+              message: `Order ${orderNumber} untuk ${cleanRequesterName} (${locationLabel}) menunggu diproses.`,
+              category: 'order',
+              related_order_id: orderRow.id,
+            });
+          }
+
+          await admin.from('audit_logs').insert({
+            actor_id: user.id,
+            actor_email: user.email,
+            actor_role: user.role,
+            action: 'ADMIN_QUICK_GALLON_ORDER',
+            entity_type: 'order',
+            entity_id: orderRow.id,
+            details: {
+              order_number: orderNumber,
+              requester_name: cleanRequesterName,
+              location_id: loc.id,
+              location_label: locationLabel,
+              taken_qty: takenQty,
+              empty_returned_qty: emptyQty,
+              completed_immediately: completeNow,
+              inventory_location_id: completeNow ? resolvedInvLocId : null,
+            },
+          });
+
+          const { data: fullOrder, error: fullErr } = await admin
+            .from('orders')
+            .select('*,units(name),order_items(*),order_attachments(*),order_status_history(*)')
+            .eq('id', orderRow.id)
+            .single();
+          if (fullErr || !fullOrder) {
+            throw new Error(fullErr?.message || 'Order tersimpan tetapi gagal membaca detail.');
+          }
+
+          res.status(201).json({ order: mapSupabaseOrderRow(fullOrder), completed: completeNow });
+          return;
+        }
+
+        const result = await withLocalLock(async () => {
+          const db = loadLocalDb();
+          const loc = db.locations.find((l) => l.id === cleanLocationId);
+          if (!loc) {
+            const err = new Error('Lokasi yang dipilih tidak ditemukan.');
+            (err as Error & { status?: number }).status = 404;
+            throw err;
+          }
+          if (!loc.is_active) {
+            throw new Error('Lokasi yang dipilih sedang nonaktif.');
+          }
+
+          const unit =
+            (loc.unit_id ? db.units.find((u) => u.id === loc.unit_id) : undefined) ||
+            db.units.find((u) => u.id === user.primary_unit_id && u.is_active) ||
+            db.units.find((u) => u.is_active) ||
+            db.units[0];
+          if (!unit) {
+            throw new Error('Master unit belum tersedia di sistem.');
+          }
+
+          const locationLabel = `${loc.building} · ${loc.floor} · ${loc.room}`;
+          let bal = null as (typeof db.inventoryBalances)[number] | null;
+          if (completeNow) {
+            const invLoc = cleanInvLocId
+              ? db.inventoryLocations.find((l) => l.id === cleanInvLocId)
+              : db.inventoryLocations.find((l) => l.is_active && l.is_default) ||
+                db.inventoryLocations.find((l) => l.is_active);
+            if (!invLoc) {
+              throw new Error('Lokasi penyimpanan stok galon tidak ditemukan.');
+            }
+            if (!invLoc.is_active) {
+              throw new Error(`Lokasi stok ${invLoc.name} sedang nonaktif.`);
+            }
+            bal = db.inventoryBalances.find((b) => b.location_id === invLoc.id) || null;
+            if (!bal) {
+              throw new Error('Saldo inventaris pada lokasi gudang ini tidak ditemukan.');
+            }
+            if (bal.qty_filled < takenQty) {
+              throw new Error(
+                `Stok galon isi di ${bal.location_name} tidak mencukupi (tersedia ${bal.qty_filled}, diminta ${takenQty}).`
+              );
+            }
+          }
+
+          const orderNumber = nextSequenceNumber(db, getServicePrefix('galon'));
+          const newOrder: OrderRecord = {
+            id: `ord-${crypto.randomUUID()}`,
+            order_number: orderNumber,
+            service_type: 'galon',
+            requester_id: user.id,
+            requester_name: cleanRequesterName,
+            requester_email: user.email,
+            unit_id: unit.id,
+            unit_name: unit.name,
+            location_id: loc.id,
+            location_label: locationLabel,
+            status: completeNow ? 'Selesai' : 'Menunggu Diproses',
+            needed_date: todayDate,
+            needed_time: nowTime,
+            notes: cleanNotes || `Input cepat oleh Admin (${user.full_name}) untuk ${cleanRequesterName}.`,
+            internal_notes: `Order galon dibantu pengisiannya oleh Admin: ${user.full_name} (${user.email})`,
+            assigned_staff_id: user.id,
+            assigned_staff_name: user.full_name,
+            created_at: nowIso,
+            updated_at: nowIso,
+            processed_at: completeNow ? nowIso : null,
+            completed_at: completeNow ? nowIso : null,
+            item: {
+              gallon_requested_qty: takenQty,
+              gallon_empty_return_planned: emptyQty,
+              ...(completeNow
+                ? {
+                    gallon_delivered_qty: takenQty,
+                    gallon_empty_received_qty: emptyQty,
+                  }
+                : {}),
+            },
+            attachments: [],
+            history: [
+              ...(completeNow
+                ? [
+                    {
+                      id: `hist-${crypto.randomUUID()}`,
+                      order_id: '',
+                      from_status: 'Menunggu Diproses' as OrderStatus,
+                      to_status: 'Selesai' as OrderStatus,
+                      changed_by_name: user.full_name,
+                      note: `Dikirim/diambil ${takenQty} galon isi dari ${bal!.location_name}, diterima ${emptyQty} galon kosong.`,
+                      created_at: nowIso,
+                    },
+                  ]
+                : []),
+              {
+                id: `hist-${crypto.randomUUID()}`,
+                order_id: '',
+                from_status: null,
+                to_status: 'Menunggu Diproses',
+                changed_by_name: user.full_name,
+                note: `Order galon diinput oleh Admin (${user.full_name}) untuk ${cleanRequesterName}.`,
+                created_at: nowIso,
+              },
+            ],
+          };
+          for (const h of newOrder.history!) {
+            h.order_id = newOrder.id;
+          }
+
+          db.orders.unshift(newOrder);
+
+          if (completeNow && bal) {
+            bal.qty_filled -= takenQty;
+            bal.qty_empty += emptyQty;
+            bal.updated_at = nowIso;
+
+            db.inventoryTransactions.unshift({
+              id: `tx-${crypto.randomUUID()}`,
+              location_id: bal.location_id,
+              location_name: bal.location_name,
+              transaction_type: 'DISTRIBUTION',
+              stock_kind: 'isi',
+              qty_delta: -takenQty,
+              balance_after: bal.qty_filled,
+              reference_type: 'order',
+              reference_number: orderNumber,
+              unit_id: unit.id,
+              unit_name: unit.name,
+              notes: cleanNotes || `Pengambilan galon (${cleanRequesterName}) — input cepat Admin`,
+              created_by_name: user.full_name,
+              created_at: nowIso,
+            });
+
+            if (emptyQty > 0) {
+              db.inventoryTransactions.unshift({
+                id: `tx-${crypto.randomUUID()}`,
+                location_id: bal.location_id,
+                location_name: bal.location_name,
+                transaction_type: 'EMPTY_RETURN',
+                stock_kind: 'kosong',
+                qty_delta: emptyQty,
+                balance_after: bal.qty_empty,
+                reference_type: 'order',
+                reference_number: orderNumber,
+                unit_id: unit.id,
+                unit_name: unit.name,
+                notes: cleanNotes || `Setor galon kosong (${cleanRequesterName}) — input cepat Admin`,
+                created_by_name: user.full_name,
+                created_at: nowIso,
+              });
+            }
+
+            const totalFilled = db.inventoryBalances.reduce((s, b) => s + b.qty_filled, 0);
+            if (totalFilled <= db.settings.gallon_min_stock) {
+              addNotification(db, {
+                target_role: 'admin_resources',
+                title: 'Peringatan Stok Galon Minimum',
+                message: `Total stok galon isi tersisa ${totalFilled} galon (batas minimum ${db.settings.gallon_min_stock}).`,
+                category: 'inventory',
+              });
+            }
+          } else {
+            addNotification(db, {
+              target_role: 'admin_resources',
+              title: 'Order Galon Baru (Input Admin)',
+              message: `Order ${orderNumber} untuk ${cleanRequesterName} (${locationLabel}) menunggu diproses.`,
+              category: 'order',
+              related_order_id: newOrder.id,
+            });
+          }
+
+          appendAudit(db, user, 'ADMIN_QUICK_GALLON_ORDER', 'order', newOrder.id, {
+            order_number: orderNumber,
+            requester_name: cleanRequesterName,
+            location_id: loc.id,
+            location_label: locationLabel,
+            taken_qty: takenQty,
+            empty_returned_qty: emptyQty,
+            completed_immediately: completeNow,
+            inventory_location_id: bal ? bal.location_id : null,
+          });
+
+          saveLocalDb(db);
+          return { order: newOrder, completed: completeNow };
+        });
+
+        res.status(201).json(result);
+      } catch (err) {
+        const e = err as Error & { status?: number };
+        res.status(e.status || 400).json({ error: e.message });
+      }
+    }
+  );
+
   // 7. Atomic Gallon Delivery & Empty Return Completion
   router.post(
     '/orders/:id/complete-gallon',
