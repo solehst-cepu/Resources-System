@@ -76,7 +76,7 @@ export async function apiRequest<T>(
 ): Promise<T> {
   const method = options.method || 'GET';
 
-  if (method !== 'GET' && path.startsWith('/master')) {
+  if (method !== 'GET' && (path.startsWith('/master') || path.startsWith('/inventory/locations'))) {
     invalidateClientMasterCache();
   }
 

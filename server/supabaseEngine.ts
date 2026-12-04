@@ -375,6 +375,12 @@ async function fetchMasterDataUncached(isAdmin: boolean) {
     admin.from('app_settings').select('key,value'),
   ]);
 
+  let invLocData = invLocRes.data;
+  if (invLocRes.error && invLocRes.error.message.includes('is_active')) {
+    const fb = await admin.from('inventory_locations').select('id,code,name,building,is_default').order('code');
+    invLocData = (fb.data || []).map((l) => ({ ...l, is_active: true }));
+  }
+
   let users: UserProfile[] = [];
   if (isAdmin) {
     const [profRes, rolesRes, assignRes] = await Promise.all([
@@ -422,7 +428,10 @@ async function fetchMasterDataUncached(isAdmin: boolean) {
       unit_name: (l.units as { name?: string } | null)?.name || '-',
       is_active: l.is_active,
     })),
-    inventoryLocations: invLocRes.data || [],
+    inventoryLocations: (invLocData || []).map((l: Record<string, unknown>) => ({
+      ...l,
+      is_active: l.is_active !== false,
+    })),
     settings: {
       allowed_email_domain: String(settingsObj.allowed_email_domain ?? 'lazuardi.sch.id').replace(/"/g, ''),
       gallon_min_stock: Number(settingsObj.gallon_min_stock ?? 15),

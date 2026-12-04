@@ -1715,6 +1715,19 @@ export function createApiRouter(): express.Router {
 
         if (isSupabaseConfigured()) {
           const admin = getSupabaseAdmin()!;
+          const { data: locCheck } = await admin
+            .from('inventory_locations')
+            .select('id,name,is_active')
+            .eq('id', location_id)
+            .maybeSingle();
+          if (!locCheck) {
+            res.status(404).json({ error: 'Lokasi penyimpanan stok tidak ditemukan.' });
+            return;
+          }
+          if (!locCheck.is_active) {
+            res.status(400).json({ error: `Lokasi ${locCheck.name} sedang nonaktif dan tidak dapat digunakan.` });
+            return;
+          }
           const { data, error } = await admin.rpc('rpc_complete_gallon_delivery', {
             p_order_id: id,
             p_location_id: location_id,
@@ -1741,6 +1754,10 @@ export function createApiRouter(): express.Router {
             throw new Error('Order yang dibatalkan tidak dapat diselesaikan.');
           }
 
+          const invLoc = db.inventoryLocations.find((l) => l.id === location_id);
+          if (invLoc && !invLoc.is_active) {
+            throw new Error(`Lokasi ${invLoc.name} sedang nonaktif dan tidak dapat digunakan.`);
+          }
           const bal = db.inventoryBalances.find((b) => b.location_id === location_id);
           if (!bal) throw new Error('Lokasi penyimpanan stok tidak ditemukan.');
           if (bal.qty_filled < dQty) {
@@ -1856,8 +1873,14 @@ export function createApiRouter(): express.Router {
 
       if (isSupabaseConfigured()) {
         const admin = getSupabaseAdmin()!;
-        const [balRes, setRes, ordersRes] = await Promise.all([
-          admin.from('inventory_balances').select('*,inventory_locations(code,name,building)'),
+        const [balRes, locRes, setRes, ordersRes] = await Promise.all([
+          admin
+            .from('inventory_balances')
+            .select('*,inventory_locations(code,name,building,is_default,is_active)'),
+          admin
+            .from('inventory_locations')
+            .select('id,code,name,building,is_default,is_active')
+            .order('code'),
           admin.from('app_settings').select('value').eq('key', 'gallon_min_stock').single(),
           admin
             .from('orders')
@@ -1866,18 +1889,79 @@ export function createApiRouter(): express.Router {
             .in('status', ['Menunggu Diproses', 'Diproses', 'Dalam Pengiriman']),
         ]);
 
-        const balances = (balRes.data || []).map((b: Record<string, unknown>) => ({
-          id: b.id,
-          location_id: b.location_id,
-          location_code: (b.inventory_locations as { code?: string })?.code || '-',
-          location_name: (b.inventory_locations as { name?: string })?.name || '-',
-          building: (b.inventory_locations as { building?: string })?.building || '-',
-          qty_filled: Number(b.qty_filled || 0),
-          qty_empty: Number(b.qty_empty || 0),
-          qty_damaged: Number(b.qty_damaged || 0),
-          qty_lost: Number(b.qty_lost || 0),
-          updated_at: b.updated_at,
+        let balRows = balRes.data;
+        let locRows = locRes.data;
+
+        if (
+          (balRes.error && balRes.error.message.includes('is_active')) ||
+          (locRes.error && locRes.error.message.includes('is_active'))
+        ) {
+          const [balFb, locFb] = await Promise.all([
+            admin.from('inventory_balances').select('*,inventory_locations(code,name,building,is_default)'),
+            admin.from('inventory_locations').select('id,code,name,building,is_default').order('code'),
+          ]);
+          if (balFb.error) throw new Error(balFb.error.message);
+          if (locFb.error) throw new Error(locFb.error.message);
+          balRows = balFb.data;
+          locRows = (locFb.data || []).map((l) => ({ ...l, is_active: true }));
+        } else {
+          if (balRes.error) throw new Error(balRes.error.message);
+          if (locRes.error) throw new Error(locRes.error.message);
+        }
+
+        const locations = (locRows || []).map((l: Record<string, unknown>) => ({
+          id: l.id as string,
+          code: l.code as string,
+          name: l.name as string,
+          building: l.building as string,
+          is_default: Boolean(l.is_default),
+          is_active: l.is_active !== false,
         }));
+
+        const mappedBalances = (balRows || []).map((b: Record<string, unknown>) => {
+          const loc = b.inventory_locations as {
+            code?: string;
+            name?: string;
+            building?: string;
+            is_default?: boolean;
+            is_active?: boolean;
+          } | null;
+          return {
+            id: b.id as string,
+            location_id: b.location_id as string,
+            location_code: loc?.code || '-',
+            location_name: loc?.name || '-',
+            building: loc?.building || '-',
+            is_default: Boolean(loc?.is_default),
+            is_active: loc?.is_active !== false,
+            qty_filled: Number(b.qty_filled || 0),
+            qty_empty: Number(b.qty_empty || 0),
+            qty_damaged: Number(b.qty_damaged || 0),
+            qty_lost: Number(b.qty_lost || 0),
+            updated_at: String(b.updated_at || new Date().toISOString()),
+          };
+        });
+
+        const balByLoc = new Set(mappedBalances.map((b) => b.location_id));
+        for (const loc of locations) {
+          if (!balByLoc.has(loc.id)) {
+            mappedBalances.push({
+              id: `virtual-bal-${loc.id}`,
+              location_id: loc.id,
+              location_code: loc.code,
+              location_name: loc.name,
+              building: loc.building,
+              is_default: loc.is_default,
+              is_active: loc.is_active,
+              qty_filled: 0,
+              qty_empty: 0,
+              qty_damaged: 0,
+              qty_lost: 0,
+              updated_at: new Date().toISOString(),
+            });
+          }
+        }
+        mappedBalances.sort((a, b) => a.location_code.localeCompare(b.location_code));
 
         const allocated = (ordersRes.data || []).reduce((acc: number, row: Record<string, unknown>) => {
           const items = (row.order_items as Array<{ gallon_requested_qty?: number }>) || [];
@@ -1885,7 +1969,12 @@ export function createApiRouter(): express.Router {
         }, 0);
 
         if (!isAdmin) {
-          res.json({ balances, allocated, minThreshold: Number(setRes.data?.value ?? 15) });
+          res.json({
+            balances: mappedBalances,
+            locations,
+            allocated,
+            minThreshold: Number(setRes.data?.value ?? 15),
+          });
           return;
         }
 
@@ -1913,7 +2002,8 @@ export function createApiRouter(): express.Router {
         ]);
 
         res.json({
-          balances,
+          balances: mappedBalances,
+          locations,
           allocated,
           minThreshold: Number(setRes.data?.value ?? 15),
           transactions: (txRes.data || []).map((t: Record<string, unknown>) => ({
@@ -1939,6 +2029,19 @@ export function createApiRouter(): express.Router {
       }
 
       const db = loadLocalDb();
+      const locMap = new Map(db.inventoryLocations.map((l) => [l.id, l]));
+      const balances = db.inventoryBalances.map((b) => {
+        const loc = locMap.get(b.location_id);
+        return {
+          ...b,
+          location_code: loc?.code || b.location_code,
+          location_name: loc?.name || b.location_name,
+          building: loc?.building || b.building,
+          is_default: loc?.is_default ?? false,
+          is_active: loc ? loc.is_active : true,
+        };
+      });
+
       const allocated = db.orders
         .filter(
           (o) =>
@@ -1949,7 +2052,8 @@ export function createApiRouter(): express.Router {
 
       if (!isAdmin) {
         res.json({
-          balances: db.inventoryBalances,
+          balances,
+          locations: db.inventoryLocations,
           allocated,
           minThreshold: db.settings.gallon_min_stock,
         });
@@ -1957,7 +2061,8 @@ export function createApiRouter(): express.Router {
       }
 
       res.json({
-        balances: db.inventoryBalances,
+        balances,
+        locations: db.inventoryLocations,
         allocated,
         minThreshold: db.settings.gallon_min_stock,
         transactions: db.inventoryTransactions.slice(0, 100),
@@ -1969,6 +2074,545 @@ export function createApiRouter(): express.Router {
       res.status(500).json({ error: (err as Error).message });
     }
   });
+
+  // Manajemen Lokasi Penyimpanan Inventory Galon (CRUD)
+  router.post(
+    '/inventory/locations',
+    requireAuth,
+    requireRoles('super_admin', 'admin_resources'),
+    async (req: AuthedRequest, res) => {
+      try {
+        const user = req.lrmsUser!;
+        const cleanCode = String(req.body?.code || '').trim().toUpperCase();
+        const cleanName = String(req.body?.name || '').trim();
+        const cleanBuilding = String(req.body?.building || '').trim();
+        const isDefault = Boolean(req.body?.is_default);
+
+        if (!cleanCode || !cleanName || !cleanBuilding) {
+          res.status(400).json({ error: 'Kode lokasi, nama penyimpanan, dan gedung wajib diisi.' });
+          return;
+        }
+        if (cleanCode.length > 32 || cleanName.length > 120 || cleanBuilding.length > 120) {
+          res.status(400).json({ error: 'Panjang kode, nama, atau gedung melebihi batas.' });
+          return;
+        }
+
+        if (isSupabaseConfigured()) {
+          const admin = getSupabaseAdmin()!;
+          const { data: dup } = await admin
+            .from('inventory_locations')
+            .select('id')
+            .ilike('code', cleanCode)
+            .maybeSingle();
+          if (dup) {
+            res.status(400).json({ error: `Kode lokasi ${cleanCode} sudah digunakan.` });
+            return;
+          }
+
+          let { data: item } = await admin
+            .from('inventory_items')
+            .select('id')
+            .eq('sku', 'GALON-19L')
+            .maybeSingle();
+          if (!item) {
+            const { data: createdItem, error: itemErr } = await admin
+              .from('inventory_items')
+              .insert({
+                sku: 'GALON-19L',
+                name: 'Air Mineral Galon 19L',
+                category: 'air_galon',
+                unit_of_measure: 'Galon',
+                min_stock_threshold: 15,
+                is_active: true,
+              })
+              .select('id')
+              .single();
+            if (itemErr || !createdItem) throw new Error(itemErr?.message || 'Gagal menyiapkan master item galon.');
+            item = createdItem;
+          }
+
+          if (isDefault) {
+            await admin.from('inventory_locations').update({ is_default: false }).neq('id', '00000000-0000-0000-0000-000000000000');
+          }
+
+          const { data: createdLoc, error: locErr } = await admin
+            .from('inventory_locations')
+            .insert({
+              code: cleanCode,
+              name: cleanName,
+              building: cleanBuilding,
+              is_default: isDefault,
+              is_active: true,
+            })
+            .select('*')
+            .single();
+          if (locErr || !createdLoc) throw new Error(locErr?.message || 'Gagal menambah lokasi penyimpanan.');
+
+          const { error: balErr } = await admin.from('inventory_balances').insert({
+            item_id: item.id,
+            location_id: createdLoc.id,
+            qty_filled: 0,
+            qty_empty: 0,
+            qty_damaged: 0,
+            qty_lost: 0,
+          });
+          if (balErr) throw new Error(balErr.message);
+
+          await admin.from('audit_logs').insert({
+            actor_id: user.id,
+            actor_email: user.email,
+            actor_role: user.role,
+            action: 'CREATE_INVENTORY_LOCATION',
+            entity_type: 'inventory_location',
+            entity_id: String(createdLoc.id),
+            details: { code: cleanCode, name: cleanName, building: cleanBuilding, is_default: isDefault },
+          });
+
+          invalidateMasterDataCache();
+          res.status(201).json({ location: createdLoc });
+          return;
+        }
+
+        const created = await withLocalLock(async () => {
+          const db = loadLocalDb();
+          if (db.inventoryLocations.some((l) => l.code.toLowerCase() === cleanCode.toLowerCase())) {
+            throw new Error(`Kode lokasi ${cleanCode} sudah digunakan.`);
+          }
+
+          if (isDefault) {
+            for (const loc of db.inventoryLocations) {
+              loc.is_default = false;
+            }
+          }
+
+          const nowIso = new Date().toISOString();
+          const newLoc = {
+            id: `invloc-${crypto.randomUUID()}`,
+            code: cleanCode,
+            name: cleanName,
+            building: cleanBuilding,
+            is_default: isDefault,
+            is_active: true,
+          };
+          db.inventoryLocations.push(newLoc);
+          db.inventoryBalances.push({
+            id: `bal-${crypto.randomUUID()}`,
+            location_id: newLoc.id,
+            location_code: cleanCode,
+            location_name: cleanName,
+            building: cleanBuilding,
+            is_default: isDefault,
+            is_active: true,
+            qty_filled: 0,
+            qty_empty: 0,
+            qty_damaged: 0,
+            qty_lost: 0,
+            updated_at: nowIso,
+          });
+          appendAudit(db, user, 'CREATE_INVENTORY_LOCATION', 'inventory_location', newLoc.id, {
+            code: cleanCode,
+            name: cleanName,
+            building: cleanBuilding,
+            is_default: isDefault,
+          });
+          saveLocalDb(db);
+          return newLoc;
+        });
+
+        invalidateMasterDataCache();
+        res.status(201).json({ location: created });
+      } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+      }
+    }
+  );
+
+  router.patch(
+    '/inventory/locations/:id',
+    requireAuth,
+    requireRoles('super_admin', 'admin_resources'),
+    async (req: AuthedRequest, res) => {
+      try {
+        const user = req.lrmsUser!;
+        const { id } = req.params;
+        const { code, name, building, is_default, is_active } = req.body as {
+          code?: string;
+          name?: string;
+          building?: string;
+          is_default?: boolean;
+          is_active?: boolean;
+        };
+
+        const cleanCode = code !== undefined ? String(code).trim().toUpperCase() : undefined;
+        const cleanName = name !== undefined ? String(name).trim() : undefined;
+        const cleanBuilding = building !== undefined ? String(building).trim() : undefined;
+
+        if (cleanCode !== undefined && !cleanCode) {
+          res.status(400).json({ error: 'Kode lokasi tidak boleh kosong.' });
+          return;
+        }
+        if (cleanName !== undefined && !cleanName) {
+          res.status(400).json({ error: 'Nama penyimpanan tidak boleh kosong.' });
+          return;
+        }
+        if (cleanBuilding !== undefined && !cleanBuilding) {
+          res.status(400).json({ error: 'Nama gedung tidak boleh kosong.' });
+          return;
+        }
+        if (
+          (cleanCode !== undefined && cleanCode.length > 32) ||
+          (cleanName !== undefined && cleanName.length > 120) ||
+          (cleanBuilding !== undefined && cleanBuilding.length > 120)
+        ) {
+          res.status(400).json({ error: 'Panjang kode, nama, atau gedung melebihi batas.' });
+          return;
+        }
+
+        if (isSupabaseConfigured()) {
+          const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+          if (!uuidRegex.test(id)) {
+            res.status(400).json({ error: 'Format ID lokasi penyimpanan tidak valid.' });
+            return;
+          }
+
+          const admin = getSupabaseAdmin()!;
+          const { data: allLocs, error: listErr } = await admin
+            .from('inventory_locations')
+            .select('id,code,name,building,is_default,is_active');
+          if (listErr) throw new Error(listErr.message);
+
+          const existing = (allLocs || []).find((l) => l.id === id);
+          if (!existing) {
+            res.status(404).json({ error: 'Lokasi penyimpanan tidak ditemukan.' });
+            return;
+          }
+
+          if (cleanCode && (allLocs || []).some((l) => l.id !== id && String(l.code).toLowerCase() === cleanCode.toLowerCase())) {
+            res.status(400).json({ error: `Kode lokasi ${cleanCode} sudah digunakan lokasi lain.` });
+            return;
+          }
+
+          const nextDefault = is_default !== undefined ? Boolean(is_default) : Boolean(existing.is_default);
+          const nextActive =
+            is_active !== undefined
+              ? Boolean(is_active)
+              : nextDefault
+              ? true
+              : existing.is_active !== false;
+
+          if (nextDefault && !nextActive) {
+            res.status(400).json({
+              error: 'Lokasi default tidak dapat dinonaktifkan. Jadikan lokasi lain sebagai default terlebih dahulu.',
+            });
+            return;
+          }
+
+          const remainingActive = (allLocs || []).filter((l) => (l.id === id ? nextActive : l.is_active !== false));
+          if (remainingActive.length === 0) {
+            res.status(400).json({ error: 'Minimal harus ada satu lokasi penyimpanan yang aktif.' });
+            return;
+          }
+
+          if (is_default === true) {
+            await admin.from('inventory_locations').update({ is_default: false }).neq('id', id);
+          }
+
+          const patch: Record<string, unknown> = {
+            is_default: nextDefault,
+            is_active: nextActive,
+          };
+          if (cleanCode !== undefined) patch.code = cleanCode;
+          if (cleanName !== undefined) patch.name = cleanName;
+          if (cleanBuilding !== undefined) patch.building = cleanBuilding;
+
+          const { data: updated, error: updErr } = await admin
+            .from('inventory_locations')
+            .update(patch)
+            .eq('id', id)
+            .select('*')
+            .single();
+          if (updErr || !updated) throw new Error(updErr?.message || 'Gagal memperbarui lokasi penyimpanan.');
+
+          await admin.from('audit_logs').insert({
+            actor_id: user.id,
+            actor_email: user.email,
+            actor_role: user.role,
+            action: 'UPDATE_INVENTORY_LOCATION',
+            entity_type: 'inventory_location',
+            entity_id: id,
+            details: {
+              previous: {
+                code: existing.code,
+                name: existing.name,
+                building: existing.building,
+                is_default: existing.is_default,
+                is_active: existing.is_active,
+              },
+              updated: patch,
+            },
+          });
+
+          invalidateMasterDataCache();
+          res.json({ location: updated });
+          return;
+        }
+
+        const updated = await withLocalLock(async () => {
+          const db = loadLocalDb();
+          const target = db.inventoryLocations.find((l) => l.id === id);
+          if (!target) {
+            const err = new Error('Lokasi penyimpanan tidak ditemukan.');
+            (err as Error & { status?: number }).status = 404;
+            throw err;
+          }
+
+          if (cleanCode && db.inventoryLocations.some((l) => l.id !== id && l.code.toLowerCase() === cleanCode.toLowerCase())) {
+            throw new Error(`Kode lokasi ${cleanCode} sudah digunakan lokasi lain.`);
+          }
+
+          const nextDefault = is_default !== undefined ? Boolean(is_default) : target.is_default;
+          const nextActive =
+            is_active !== undefined ? Boolean(is_active) : nextDefault ? true : target.is_active;
+
+          if (nextDefault && !nextActive) {
+            throw new Error(
+              'Lokasi default tidak dapat dinonaktifkan. Jadikan lokasi lain sebagai default terlebih dahulu.'
+            );
+          }
+
+          const remainingActive = db.inventoryLocations.filter((l) => (l.id === id ? nextActive : l.is_active));
+          if (remainingActive.length === 0) {
+            throw new Error('Minimal harus ada satu lokasi penyimpanan yang aktif.');
+          }
+
+          if (is_default === true) {
+            for (const loc of db.inventoryLocations) {
+              if (loc.id !== id) loc.is_default = false;
+            }
+          }
+
+          if (cleanCode !== undefined) target.code = cleanCode;
+          if (cleanName !== undefined) target.name = cleanName;
+          if (cleanBuilding !== undefined) target.building = cleanBuilding;
+          target.is_default = nextDefault;
+          target.is_active = nextActive;
+
+          for (const bal of db.inventoryBalances) {
+            if (bal.location_id === id) {
+              bal.location_code = target.code;
+              bal.location_name = target.name;
+              bal.building = target.building;
+              bal.is_default = target.is_default;
+              bal.is_active = target.is_active;
+            } else if (is_default === true) {
+              bal.is_default = false;
+            }
+          }
+          for (const opn of db.stockOpnames) {
+            if (opn.location_id === id) opn.location_name = target.name;
+          }
+          for (const rcv of db.inventoryReceipts) {
+            if (rcv.location_id === id) rcv.location_name = target.name;
+          }
+          for (const adj of db.inventoryAdjustments) {
+            if (adj.location_id === id) adj.location_name = target.name;
+          }
+          for (const tx of db.inventoryTransactions) {
+            if (tx.location_id === id) tx.location_name = target.name;
+          }
+
+          appendAudit(db, user, 'UPDATE_INVENTORY_LOCATION', 'inventory_location', target.id, {
+            code: target.code,
+            name: target.name,
+            building: target.building,
+            is_default: target.is_default,
+            is_active: target.is_active,
+          });
+          saveLocalDb(db);
+          return target;
+        });
+
+        invalidateMasterDataCache();
+        res.json({ location: updated });
+      } catch (err) {
+        const e = err as Error & { status?: number };
+        res.status(e.status || 400).json({ error: e.message });
+      }
+    }
+  );
+
+  router.delete(
+    '/inventory/locations/:id',
+    requireAuth,
+    requireRoles('super_admin', 'admin_resources'),
+    async (req: AuthedRequest, res) => {
+      try {
+        const user = req.lrmsUser!;
+        const { id } = req.params;
+
+        if (isSupabaseConfigured()) {
+          const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+          if (!uuidRegex.test(id)) {
+            res.status(400).json({ error: 'Format ID lokasi penyimpanan tidak valid.' });
+            return;
+          }
+
+          const admin = getSupabaseAdmin()!;
+          const { data: allLocs, error: locListErr } = await admin
+            .from('inventory_locations')
+            .select('id,code,name,building,is_default,is_active');
+          if (locListErr) throw new Error(locListErr.message);
+
+          const existing = (allLocs || []).find((l) => l.id === id);
+          if (!existing) {
+            res.status(404).json({ error: 'Lokasi penyimpanan tidak ditemukan.' });
+            return;
+          }
+          if ((allLocs || []).length <= 1) {
+            res.status(400).json({ error: 'Minimal harus tersisa satu lokasi penyimpanan pada sistem.' });
+            return;
+          }
+          if (existing.is_default) {
+            res.status(400).json({
+              error: 'Lokasi gudang default tidak dapat dihapus. Jadikan lokasi lain sebagai default terlebih dahulu.',
+            });
+            return;
+          }
+
+          const [balRes, txRes, rcvRes, opnRes, adjRes] = await Promise.all([
+            admin
+              .from('inventory_balances')
+              .select('id,qty_filled,qty_empty,qty_damaged,qty_lost')
+              .eq('location_id', id),
+            admin.from('inventory_transactions').select('id', { count: 'exact', head: true }).eq('location_id', id),
+            admin.from('inventory_receipts').select('id', { count: 'exact', head: true }).eq('location_id', id),
+            admin.from('inventory_stock_opnames').select('id,status').eq('location_id', id),
+            admin.from('inventory_adjustments').select('id', { count: 'exact', head: true }).eq('location_id', id),
+          ]);
+
+          const balRows = balRes.data || [];
+          const sumFilled = balRows.reduce((s, r) => s + Number(r.qty_filled || 0), 0);
+          const sumEmpty = balRows.reduce((s, r) => s + Number(r.qty_empty || 0), 0);
+          const sumDamaged = balRows.reduce((s, r) => s + Number(r.qty_damaged || 0), 0);
+          const sumLost = balRows.reduce((s, r) => s + Number(r.qty_lost || 0), 0);
+          if (sumFilled + sumEmpty + sumDamaged + sumLost > 0) {
+            res.status(400).json({
+              error: `Lokasi ${existing.name} masih memiliki saldo stok (Isi: ${sumFilled}, Kosong: ${sumEmpty}, Rusak: ${sumDamaged}, Hilang: ${sumLost}). Nol-kan saldo melalui Penyesuaian Stok atau Stock Opname terlebih dahulu, atau nonaktifkan lokasi ini.`,
+            });
+            return;
+          }
+
+          const opnameList = opnRes.data || [];
+          const hasOnlyDraftOpnames =
+            (txRes.count || 0) === 0 &&
+            (rcvRes.count || 0) === 0 &&
+            (adjRes.count || 0) === 0 &&
+            opnameList.length > 0 &&
+            opnameList.every((op) => op.status === 'Draft');
+
+          if (hasOnlyDraftOpnames) {
+            res.status(400).json({
+              error: `Lokasi ${existing.name} masih memiliki draft Stock Opname. Hapus draft Stock Opname tersebut terlebih dahulu atau nonaktifkan lokasi ini.`,
+            });
+            return;
+          }
+
+          if (
+            (txRes.count || 0) > 0 ||
+            (rcvRes.count || 0) > 0 ||
+            (adjRes.count || 0) > 0 ||
+            opnameList.length > 0
+          ) {
+            res.status(400).json({
+              error: `Lokasi ${existing.name} sudah memiliki riwayat mutasi, penerimaan, atau Stock Opname sehingga tidak dapat dihapus permanen demi audit trail. Gunakan tombol Nonaktifkan agar lokasi tidak lagi muncul pada Stock Opname.`,
+            });
+            return;
+          }
+
+          const { error: delBalErr } = await admin.from('inventory_balances').delete().eq('location_id', id);
+          if (delBalErr) throw new Error(delBalErr.message);
+
+          const { error: delLocErr } = await admin.from('inventory_locations').delete().eq('id', id);
+          if (delLocErr) throw new Error(delLocErr.message);
+
+          await admin.from('audit_logs').insert({
+            actor_id: user.id,
+            actor_email: user.email,
+            actor_role: user.role,
+            action: 'DELETE_INVENTORY_LOCATION',
+            entity_type: 'inventory_location',
+            entity_id: id,
+            details: {
+              code: existing.code,
+              name: existing.name,
+              building: existing.building,
+            },
+          });
+
+          invalidateMasterDataCache();
+          res.json({ success: true });
+          return;
+        }
+
+        await withLocalLock(async () => {
+          const db = loadLocalDb();
+          const idx = db.inventoryLocations.findIndex((l) => l.id === id);
+          if (idx === -1) {
+            const err = new Error('Lokasi penyimpanan tidak ditemukan.');
+            (err as Error & { status?: number }).status = 404;
+            throw err;
+          }
+          if (db.inventoryLocations.length <= 1) {
+            throw new Error('Minimal harus tersisa satu lokasi penyimpanan pada sistem.');
+          }
+          const target = db.inventoryLocations[idx];
+          if (target.is_default) {
+            throw new Error(
+              'Lokasi gudang default tidak dapat dihapus. Jadikan lokasi lain sebagai default terlebih dahulu.'
+            );
+          }
+
+          const bal = db.inventoryBalances.find((b) => b.location_id === id);
+          if (bal && bal.qty_filled + bal.qty_empty + bal.qty_damaged + bal.qty_lost > 0) {
+            throw new Error(
+              `Lokasi ${target.name} masih memiliki saldo stok (Isi: ${bal.qty_filled}, Kosong: ${bal.qty_empty}, Rusak: ${bal.qty_damaged}, Hilang: ${bal.qty_lost}). Nol-kan saldo melalui Penyesuaian Stok atau Stock Opname terlebih dahulu, atau nonaktifkan lokasi ini.`
+            );
+          }
+
+          const hasTx = db.inventoryTransactions.some((t) => t.location_id === id);
+          const hasRcv = db.inventoryReceipts.some((r) => r.location_id === id);
+          const hasAdj = db.inventoryAdjustments.some((a) => a.location_id === id);
+          const opnamesForLoc = db.stockOpnames.filter((o) => o.location_id === id);
+
+          if (!hasTx && !hasRcv && !hasAdj && opnamesForLoc.length > 0 && opnamesForLoc.every((o) => o.status === 'Draft')) {
+            throw new Error(
+              `Lokasi ${target.name} masih memiliki draft Stock Opname. Hapus draft Stock Opname tersebut terlebih dahulu atau nonaktifkan lokasi ini.`
+            );
+          }
+          if (hasTx || hasRcv || hasAdj || opnamesForLoc.length > 0) {
+            throw new Error(
+              `Lokasi ${target.name} sudah memiliki riwayat mutasi, penerimaan, atau Stock Opname sehingga tidak dapat dihapus permanen demi audit trail. Gunakan tombol Nonaktifkan agar lokasi tidak lagi muncul pada Stock Opname.`
+            );
+          }
+
+          db.inventoryLocations.splice(idx, 1);
+          db.inventoryBalances = db.inventoryBalances.filter((b) => b.location_id !== id);
+          appendAudit(db, user, 'DELETE_INVENTORY_LOCATION', 'inventory_location', target.id, {
+            code: target.code,
+            name: target.name,
+            building: target.building,
+          });
+          saveLocalDb(db);
+        });
+
+        invalidateMasterDataCache();
+        res.json({ success: true });
+      } catch (err) {
+        const e = err as Error & { status?: number };
+        res.status(e.status || 400).json({ error: e.message });
+      }
+    }
+  );
 
   // Barang Masuk
   router.post(
@@ -1988,6 +2632,15 @@ export function createApiRouter(): express.Router {
 
         if (isSupabaseConfigured()) {
           const admin = getSupabaseAdmin()!;
+          const { data: locCheck } = await admin
+            .from('inventory_locations')
+            .select('id,name,is_active')
+            .eq('id', location_id)
+            .maybeSingle();
+          if (!locCheck) throw new Error('Lokasi penyimpanan tidak ditemukan.');
+          if (!locCheck.is_active) {
+            throw new Error(`Lokasi ${locCheck.name} sedang nonaktif dan tidak dapat menerima barang masuk.`);
+          }
           const { data: item } = await admin.from('inventory_items').select('id').eq('sku', 'GALON-19L').single();
           const { data: bal } = await admin
             .from('inventory_balances')
@@ -2062,6 +2715,10 @@ export function createApiRouter(): express.Router {
 
         const receipt = await withLocalLock(async () => {
           const db = loadLocalDb();
+          const invLoc = db.inventoryLocations.find((l) => l.id === location_id);
+          if (invLoc && !invLoc.is_active) {
+            throw new Error(`Lokasi ${invLoc.name} sedang nonaktif dan tidak dapat menerima barang masuk.`);
+          }
           const bal = db.inventoryBalances.find((b) => b.location_id === location_id);
           if (!bal) throw new Error('Lokasi penyimpanan tidak ditemukan.');
           const rcvNum = nextSequenceNumber(db, 'RCV');
@@ -2148,6 +2805,15 @@ export function createApiRouter(): express.Router {
 
         if (isSupabaseConfigured()) {
           const admin = getSupabaseAdmin()!;
+          const { data: locCheck } = await admin
+            .from('inventory_locations')
+            .select('id,name,is_active')
+            .eq('id', location_id)
+            .maybeSingle();
+          if (!locCheck) throw new Error('Lokasi penyimpanan tidak ditemukan.');
+          if (!locCheck.is_active) {
+            throw new Error(`Lokasi ${locCheck.name} sedang nonaktif dan tidak dapat menerima pengembalian.`);
+          }
           const { data: item } = await admin.from('inventory_items').select('id').eq('sku', 'GALON-19L').single();
           const { data: bal } = await admin
             .from('inventory_balances')
@@ -2179,6 +2845,10 @@ export function createApiRouter(): express.Router {
 
         const tx = await withLocalLock(async () => {
           const db = loadLocalDb();
+          const invLoc = db.inventoryLocations.find((l) => l.id === location_id);
+          if (invLoc && !invLoc.is_active) {
+            throw new Error(`Lokasi ${invLoc.name} sedang nonaktif dan tidak dapat menerima pengembalian.`);
+          }
           const bal = db.inventoryBalances.find((b) => b.location_id === location_id);
           if (!bal) throw new Error('Lokasi penyimpanan tidak ditemukan.');
           const unit = db.units.find((u) => u.id === unit_id);
@@ -2242,6 +2912,15 @@ export function createApiRouter(): express.Router {
 
         if (isSupabaseConfigured()) {
           const admin = getSupabaseAdmin()!;
+          const { data: locCheck } = await admin
+            .from('inventory_locations')
+            .select('id,name,is_active')
+            .eq('id', location_id)
+            .maybeSingle();
+          if (!locCheck) throw new Error('Lokasi penyimpanan tidak ditemukan.');
+          if (!locCheck.is_active) {
+            throw new Error(`Lokasi ${locCheck.name} berstatus nonaktif sehingga dikunci dari Stock Opname baru.`);
+          }
           const { data: bal } = await admin
             .from('inventory_balances')
             .select('*')
@@ -2290,6 +2969,10 @@ export function createApiRouter(): express.Router {
 
         const opname = await withLocalLock(async () => {
           const db = loadLocalDb();
+          const invLoc = db.inventoryLocations.find((l) => l.id === location_id);
+          if (invLoc && !invLoc.is_active) {
+            throw new Error(`Lokasi ${invLoc.name} berstatus nonaktif sehingga dikunci dari Stock Opname baru.`);
+          }
           const bal = db.inventoryBalances.find((b) => b.location_id === location_id);
           if (!bal) throw new Error('Lokasi penyimpanan tidak ditemukan.');
           const opNum = nextSequenceNumber(db, 'OPN');
@@ -2440,6 +3123,80 @@ export function createApiRouter(): express.Router {
     }
   );
 
+  // Hapus Draft Stock Opname (Hanya Draft; status Final permanen demi audit)
+  router.delete(
+    '/inventory/opnames/:id',
+    requireAuth,
+    requireRoles('super_admin', 'admin_resources'),
+    async (req: AuthedRequest, res) => {
+      try {
+        const user = req.lrmsUser!;
+        const { id } = req.params;
+
+        if (isSupabaseConfigured()) {
+          const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+          if (!uuidRegex.test(id)) {
+            res.status(400).json({ error: 'Format ID Stock Opname tidak valid.' });
+            return;
+          }
+          const admin = getSupabaseAdmin()!;
+          const { data: opRow, error: fetchErr } = await admin
+            .from('inventory_stock_opnames')
+            .select('id,opname_number,status,location_id')
+            .eq('id', id)
+            .maybeSingle();
+          if (fetchErr) throw new Error(fetchErr.message);
+          if (!opRow) {
+            res.status(404).json({ error: 'Stock opname tidak ditemukan.' });
+            return;
+          }
+          if (opRow.status === 'Final') {
+            res.status(400).json({ error: 'Stock opname berstatus Final bersifat permanen dan tidak dapat dihapus.' });
+            return;
+          }
+          const { error: delErr } = await admin.from('inventory_stock_opnames').delete().eq('id', id);
+          if (delErr) throw new Error(delErr.message);
+
+          await admin.from('audit_logs').insert({
+            actor_id: user.id,
+            actor_email: user.email,
+            actor_role: user.role,
+            action: 'DELETE_OPNAME_DRAFT',
+            entity_type: 'stock_opname',
+            entity_id: id,
+            details: { opname_number: opRow.opname_number },
+          });
+          res.json({ success: true });
+          return;
+        }
+
+        await withLocalLock(async () => {
+          const db = loadLocalDb();
+          const idx = db.stockOpnames.findIndex((o) => o.id === id);
+          if (idx === -1) {
+            const err = new Error('Stock opname tidak ditemukan.');
+            (err as Error & { status?: number }).status = 404;
+            throw err;
+          }
+          const target = db.stockOpnames[idx];
+          if (target.status === 'Final') {
+            throw new Error('Stock opname berstatus Final bersifat permanen dan tidak dapat dihapus.');
+          }
+          db.stockOpnames.splice(idx, 1);
+          appendAudit(db, user, 'DELETE_OPNAME_DRAFT', 'stock_opname', target.id, {
+            opname_number: target.opname_number,
+            location: target.location_name,
+          });
+          saveLocalDb(db);
+        });
+        res.json({ success: true });
+      } catch (err) {
+        const e = err as Error & { status?: number };
+        res.status(e.status || 400).json({ error: e.message });
+      }
+    }
+  );
+
   // Penyesuaian Stok Manual (termasuk galon rusak/hilang)
   router.post(
     '/inventory/adjustments',
@@ -2463,6 +3220,15 @@ export function createApiRouter(): express.Router {
 
         if (isSupabaseConfigured()) {
           const admin = getSupabaseAdmin()!;
+          const { data: locCheck } = await admin
+            .from('inventory_locations')
+            .select('id,name,is_active')
+            .eq('id', location_id)
+            .maybeSingle();
+          if (!locCheck) throw new Error('Lokasi penyimpanan tidak ditemukan.');
+          if (!locCheck.is_active) {
+            throw new Error(`Lokasi ${locCheck.name} sedang nonaktif dan tidak dapat disesuaikan.`);
+          }
           const { data: item } = await admin.from('inventory_items').select('id').eq('sku', 'GALON-19L').single();
           const { data: bal } = await admin
             .from('inventory_balances')
@@ -2528,6 +3294,10 @@ export function createApiRouter(): express.Router {
 
         const adj = await withLocalLock(async () => {
           const db = loadLocalDb();
+          const invLoc = db.inventoryLocations.find((l) => l.id === location_id);
+          if (invLoc && !invLoc.is_active) {
+            throw new Error(`Lokasi ${invLoc.name} sedang nonaktif dan tidak dapat disesuaikan.`);
+          }
           const bal = db.inventoryBalances.find((b) => b.location_id === location_id);
           if (!bal) throw new Error('Lokasi penyimpanan tidak ditemukan.');
           const prevQty = getStockBalanceValue(bal, stock_kind);

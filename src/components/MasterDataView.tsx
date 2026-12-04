@@ -30,7 +30,11 @@ interface DeleteTarget {
   label: string;
 }
 
-export function MasterDataView() {
+export function MasterDataView({
+  onOpenInventoryLocations,
+}: {
+  onOpenInventoryLocations?: () => void;
+} = {}) {
   const { user } = useAuth();
   const { showToast } = useToast();
 
@@ -658,7 +662,23 @@ export function MasterDataView() {
 
       {/* TAB 4: MASTER LOKASI */}
       {tab === 'locations' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="space-y-4">
+          <div className="bg-blue-50/70 border border-blue-200 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs">
+            <div className="text-slate-700">
+              <strong>Catatan:</strong> Tabel di bawah adalah lokasi tujuan pengantaran layanan. Untuk tambah, edit, nonaktifkan, atau hapus{' '}
+              <strong>Lokasi Penyimpanan Galon (Stock Opname)</strong>, gunakan menu Inventory Galon.
+            </div>
+            {onOpenInventoryLocations && (
+              <button
+                type="button"
+                onClick={onOpenInventoryLocations}
+                className="px-3 py-1.5 rounded-lg bg-[#1755CE] hover:bg-[#1244a8] text-white font-semibold whitespace-nowrap shrink-0 w-fit"
+              >
+                Kelola Lokasi Penyimpanan Galon
+              </button>
+            )}
+          </div>
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           {canManageMaster && (
             <form
               onSubmit={handleSaveLocation}
@@ -806,6 +826,7 @@ export function MasterDataView() {
               </tbody>
             </table>
           </div>
+        </div>
         </div>
       )}
 

@@ -146,6 +146,8 @@ export interface InventoryBalance {
   location_code: string;
   location_name: string;
   building: string;
+  is_default?: boolean;
+  is_active?: boolean;
   qty_filled: number;
   qty_empty: number;
   qty_damaged: number;

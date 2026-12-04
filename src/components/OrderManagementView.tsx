@@ -118,11 +118,12 @@ export function OrderManagementView({
           users: UserProfile[];
         }>('/master');
         setUnits(master.units);
-        setInvLocations(master.inventoryLocations);
+        const activeLocs = master.inventoryLocations.filter((l) => l.is_active !== false);
+        setInvLocations(activeLocs.length > 0 ? activeLocs : master.inventoryLocations);
         setStaffList(
           master.users.filter((u) => u.role === 'admin_resources' || u.role === 'super_admin')
         );
-        const defLoc = master.inventoryLocations.find((l) => l.is_default) || master.inventoryLocations[0];
+        const defLoc = activeLocs.find((l) => l.is_default) || activeLocs[0] || master.inventoryLocations[0];
         if (defLoc) setGallonLocId(defLoc.id);
       } catch {
         // silent fallback

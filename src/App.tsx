@@ -33,7 +33,7 @@ import { LoginView } from './components/LoginView.tsx';
 import { DashboardView, type NavSection } from './components/DashboardView.tsx';
 import { ServiceOrderFormView } from './components/ServiceOrderForms.tsx';
 import { OrderManagementView } from './components/OrderManagementView.tsx';
-import { InventoryGallonView } from './components/InventoryGallonView.tsx';
+import { InventoryGallonView, type InventoryTab } from './components/InventoryGallonView.tsx';
 import { KepalaUnitPhotocopyReportView } from './components/KepalaUnitPhotocopyReportView.tsx';
 import { ReportsAnalyticsView } from './components/ReportsAnalyticsView.tsx';
 import { MasterDataView } from './components/MasterDataView.tsx';
@@ -47,6 +47,7 @@ function WorkspaceShell() {
   const [section, setSection] = useState<NavSection>('dashboard');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
+  const [inventoryInitialTab, setInventoryInitialTab] = useState<InventoryTab | undefined>(undefined);
 
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [notifOpen, setNotifOpen] = useState(false);
@@ -149,6 +150,9 @@ function WorkspaceShell() {
   const currentBreadcrumb = visibleNav.find((n) => n.key === section)?.label || 'Dashboard';
 
   const navigateTo = (next: NavSection) => {
+    if (next !== 'inventory_galon') {
+      setInventoryInitialTab(undefined);
+    }
     setSection(next);
     setMobileNavOpen(false);
   };
@@ -384,7 +388,10 @@ function WorkspaceShell() {
             />
           )}
           {section === 'inventory_galon' && isAdmin && (
-            <InventoryGallonView onSelectOrder={openOrderFromAnywhere} />
+            <InventoryGallonView
+              onSelectOrder={openOrderFromAnywhere}
+              initialTab={inventoryInitialTab}
+            />
           )}
           {section === 'kepala_unit_report' && (isKepalaUnit || isAdmin) && (
             <KepalaUnitPhotocopyReportView />
@@ -393,7 +400,14 @@ function WorkspaceShell() {
             <ReportsAnalyticsView />
           )}
           {section === 'google_drive' && <GoogleDriveView />}
-          {section === 'master_data' && isAdmin && <MasterDataView />}
+          {section === 'master_data' && isAdmin && (
+            <MasterDataView
+              onOpenInventoryLocations={() => {
+                setInventoryInitialTab('lokasi');
+                setSection('inventory_galon');
+              }}
+            />
+          )}
           {section === 'settings_audit' && isSuperAdmin && <SettingsAuditView />}
         </main>
       </div>
